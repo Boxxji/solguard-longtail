@@ -14,6 +14,8 @@ function parseNum(v: unknown): number | null {
   return null;
 }
 
+const UA = "SolGuard/1.0 (+https://github.com/Boxxji/solguard-longtail)";
+
 function getOnchainBase(env: Env): {
   baseUrl: string;
   headers: Record<string, string>;
@@ -28,6 +30,7 @@ function getOnchainBase(env: Env): {
       baseUrl: `${proBase}/onchain`,
       headers: {
         Accept: "application/json",
+        "User-Agent": UA,
         "x-cg-pro-api-key": apiKey,
       },
       mode: "coingecko_pro_onchain",
@@ -38,9 +41,18 @@ function getOnchainBase(env: Env): {
   ).replace(/\/$/, "");
   return {
     baseUrl: pubBase,
-    headers: { Accept: "application/json;version=20230302" },
+    headers: { Accept: "application/json;version=20230302", "User-Agent": UA },
     mode: "coingecko_geckoterminal_public",
   };
+}
+
+function getCoinGeckoV3Headers(env: Env): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "application/json", "User-Agent": UA };
+  const proKey = env.COINGECKO_API_KEY?.trim();
+  const demoKey = env.COINGECKO_DEMO_API_KEY?.trim();
+  if (proKey) headers["x-cg-pro-api-key"] = proKey;
+  else if (demoKey) headers["x-cg-demo-api-key"] = demoKey;
+  return headers;
 }
 
 function computeAgeDays(isoDate: string | null, nowMs: number): number | null {
@@ -140,6 +152,124 @@ async function fetchWithEdgeCacheAndRetry(
   return res;
 }
 
+async function fetchRaydiumV3Fallback(
+  mint: string,
+  fetcher: typeof fetch,
+): Promise<CoinGeckoTokenData | null> {
+  const [priceRes, poolsRes] = await Promise.all([
+    fetchWithEdgeCacheAndRetry(
+      `https://api-v3.raydium.io/mint/price?mints=${encodeURIComponent(mint)}`,
+      { Accept: "application/json", "User-Agent": UA },
+      fetcher,
+      60,
+    ).catch(() => null),
+    fetchWithEdgeCacheAndRetry(
+      `https://api-v3.raydium.io/pools/info/mint?mint1=${encodeURIComponent(mint)}&poolType=all&poolSortField=liquidity&sortType=desc&pageSize=6&page=1`,
+      { Accept: "application/json", "User-Agent": UA },
+      fetcher,
+      90,
+    ).catch(() => null),
+  ]);
+
+  let priceUsd: number | null = null;
+  if (priceRes && priceRes.ok) {
+    try {
+      const pJson = (await priceRes.json()) as { data?: Record<string, string | number> };
+      priceUsd = parseNum(pJson.data?.[mint]);
+    } catch {
+      priceUsd = null;
+    }
+  }
+
+  let rawPools: Array<Record<string, unknown>> = [];
+  if (poolsRes && poolsRes.ok) {
+    try {
+      const lJson = (await poolsRes.json()) as {
+        data?: { data?: Array<Record<string, unknown>> };
+      };
+      if (Array.isArray(lJson.data?.data)) rawPools = lJson.data.data;
+    } catch {
+      rawPools = [];
+    }
+  }
+
+  if (priceUsd === null && rawPools.length === 0) return null;
+
+  let symbol = "TOKEN";
+  let name = "Solana Token";
+  let decimals: number | null = null;
+  let imageUrl: string | null = null;
+  const pools: PoolSnapshot[] = [];
+
+  for (const p of rawPools) {
+    const mintA = (p.mintA ?? {}) as Record<string, unknown>;
+    const mintB = (p.mintB ?? {}) as Record<string, unknown>;
+    const matched = String(mintA.address ?? "") === mint ? mintA : String(mintB.address ?? "") === mint ? mintB : null;
+    if (matched) {
+      symbol = String(matched.symbol ?? symbol);
+      name = String(matched.name ?? name);
+      decimals = parseNum(matched.decimals) ?? decimals;
+      if (!imageUrl && typeof matched.logoURI === "string" && matched.logoURI) {
+        imageUrl = matched.logoURI;
+      }
+    }
+    const day = (p.day ?? {}) as Record<string, unknown>;
+    const tvl = parseNum(p.tvl) ?? 0;
+    const vol24 = parseNum(day.volume) ?? 0;
+    const addr = String(p.id ?? "");
+    if (!addr) continue;
+    pools.push({
+      address: addr,
+      name: `${String(mintA.symbol ?? "A")} / ${String(mintB.symbol ?? "B")}`,
+      dex: String(p.type ?? "").toLowerCase().includes("concentrated")
+        ? "raydium-clmm"
+        : "raydium",
+      createdAt: null,
+      ageDays: null,
+      reserveUsd: tvl,
+      volume24hUsd: vol24,
+      priceChange1hPct: null,
+      priceChange24hPct: null,
+      buys1h: 0,
+      sells1h: 0,
+      buys24h: 0,
+      sells24h: 0,
+    });
+  }
+
+  pools.sort((a, b) => b.reserveUsd - a.reserveUsd);
+  const totalReserveUsd = pools.reduce((s, p) => s + p.reserveUsd, 0);
+  const volume24hUsd = pools.reduce((s, p) => s + p.volume24hUsd, 0);
+
+  return {
+    address: mint,
+    name,
+    symbol,
+    decimals,
+    imageUrl,
+    coingeckoCoinId: null,
+    priceUsd,
+    fdvUsd: null,
+    marketCapUsd: null,
+    totalReserveUsd,
+    volume24hUsd,
+    gtScore: null,
+    gtVerified: false,
+    isHoneypot: null,
+    categories: [],
+    holdersCount: null,
+    top10HolderPct: null,
+    devHoldingPct: null,
+    cgMintAuthority: null,
+    cgFreezeAuthority: null,
+    websites: [],
+    twitterHandle: null,
+    description: null,
+    pools,
+    dataSource: "raydium_v3_plus_solana_rpc",
+  };
+}
+
 async function fetchSolanaFallbackOn429(
   mint: string,
   env: Env,
@@ -153,13 +283,13 @@ async function fetchSolanaFallbackOn429(
   const [cgRes, dexRes] = await Promise.all([
     fetchWithEdgeCacheAndRetry(
       `${cgBase}/coins/solana/contract/${encodeURIComponent(mint)}`,
-      { Accept: "application/json" },
+      getCoinGeckoV3Headers(env),
       fetcher,
       180,
     ).catch(() => null),
     fetchWithEdgeCacheAndRetry(
       `https://api.dexscreener.com/tokens/v1/solana/${encodeURIComponent(mint)}`,
-      { Accept: "application/json" },
+      { Accept: "application/json", "User-Agent": UA },
       fetcher,
       90,
     ).catch(() => null),
@@ -189,7 +319,9 @@ async function fetchSolanaFallbackOn429(
     }
   }
 
-  if (!cgJson && dexPairs.length === 0) return null;
+  if (!cgJson && dexPairs.length === 0) {
+    return fetchRaydiumV3Fallback(mint, fetcher);
+  }
 
   const pools: PoolSnapshot[] = dexPairs
     .map((p) => {
@@ -298,7 +430,7 @@ export async function fetchCoinGeckoSolanaToken(
   ]);
 
   if (tokenRes.status === 404) return null;
-  if (tokenRes.status === 429 || tokenRes.status === 503) {
+  if (tokenRes.status === 429 || tokenRes.status === 503 || tokenRes.status === 403) {
     const fallback = await fetchSolanaFallbackOn429(mint, env, fetcher, nowMs);
     if (fallback) return fallback;
   }

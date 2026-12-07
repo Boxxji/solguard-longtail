@@ -41,11 +41,41 @@ async function analyzeToken(
   originUrl: string,
   fetcher: typeof fetch = fetch,
 ) {
-  const [cg, onChain, rates] = await Promise.all([
-    fetchCoinGeckoSolanaToken(mint, env, fetcher),
+  const [cgResult, onChain, rates] = await Promise.all([
+    fetchCoinGeckoSolanaToken(mint, env, fetcher).catch(() => null),
     fetchOnChainMintInfo(mint, env, fetcher),
     fetchSolAndEurRates(env, fetcher),
   ]);
+  let cg = cgResult;
+  if (!cg && onChain.verified) {
+    cg = {
+      address: mint,
+      name: `Solana Mint ${mint.slice(0, 6)}...${mint.slice(-4)}`,
+      symbol: mint.slice(0, 4).toUpperCase(),
+      decimals: onChain.decimals,
+      imageUrl: null,
+      coingeckoCoinId: null,
+      priceUsd: null,
+      fdvUsd: null,
+      marketCapUsd: null,
+      totalReserveUsd: 0,
+      volume24hUsd: 0,
+      gtScore: null,
+      gtVerified: false,
+      isHoneypot: null,
+      categories: [],
+      holdersCount: null,
+      top10HolderPct: null,
+      devHoldingPct: null,
+      cgMintAuthority: onChain.mintAuthority,
+      cgFreezeAuthority: onChain.freezeAuthority,
+      websites: [],
+      twitterHandle: null,
+      description: null,
+      pools: [],
+      dataSource: "solana_mainnet_rpc_only",
+    };
+  }
   if (!cg) return null;
   return buildSafetyReport({
     mint,
