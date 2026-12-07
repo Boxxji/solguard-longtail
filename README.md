@@ -5,6 +5,15 @@
 
 SolGuard gives everyday Solana users a **2-second, zero-jargon safety answer** (`SAFE` / `CAUTION` / `HIGH RISK`) before they swap any Solana long-tail token, memecoin, stablecoin, or tokenized stock/RWA — combining **live CoinGecko on-chain market & security intelligence** with **independent Solana Mainnet RPC authority checks**, a **1-click Solana Wallet Health Companion**, and an official **Solana Blink (`Solana Actions v2.1`)**.
 
+- **Live Demo:** `https://solguard-longtail.boxxon.workers.dev`
+- **Solana Blink Manifest:** `https://solguard-longtail.boxxon.workers.dev/actions.json`
+
+## Screenshots
+
+![SolGuard Pre-Swap Safety Shield — Live JUP Check](docs/screenshots/solguard-shield-jup.png)
+
+![SolGuard Plain-Language Signals, Liquidity & Wallet Health Companion](docs/screenshots/solguard-signals.png)
+
 ---
 
 ## Why SolGuard?
