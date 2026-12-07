@@ -89,6 +89,191 @@ function parsePools(included: unknown, nowMs: number): PoolSnapshot[] {
   return pools.sort((a, b) => b.reserveUsd - a.reserveUsd);
 }
 
+async function fetchWithEdgeCacheAndRetry(
+  url: string,
+  headers: Record<string, string>,
+  fetcher: typeof fetch,
+  ttlSeconds = 120,
+): Promise<Response> {
+  // Use Cloudflare Workers edge cache when available (zero-cost rate-limit shield)
+  const useDefaultFetcher = fetcher === fetch;
+  const edgeCache =
+    useDefaultFetcher &&
+    typeof caches !== "undefined" &&
+    "default" in caches
+      ? (caches as unknown as { default: Cache }).default
+      : null;
+
+  const cacheReq = edgeCache
+    ? new Request(url, { method: "GET", headers: { Accept: headers.Accept ?? "application/json" } })
+    : null;
+
+  if (edgeCache && cacheReq) {
+    try {
+      const cached = await edgeCache.match(cacheReq);
+      if (cached) return cached;
+    } catch {
+      // Ignore cache match errors in test/local environments.
+    }
+  }
+
+  let res = await fetcher(url, { headers });
+  if (res.status === 429 || res.status === 503) {
+    await new Promise((r) => setTimeout(r, 300));
+    res = await fetcher(url, { headers });
+  }
+
+  if (edgeCache && cacheReq && res.ok) {
+    try {
+      const toCache = new Response(res.clone().body, {
+        status: res.status,
+        headers: {
+          "content-type": res.headers.get("content-type") ?? "application/json",
+          "cache-control": `public, max-age=${ttlSeconds}`,
+        },
+      });
+      await edgeCache.put(cacheReq, toCache);
+    } catch {
+      // Non-fatal cache write error
+    }
+  }
+  return res;
+}
+
+async function fetchSolanaFallbackOn429(
+  mint: string,
+  env: Env,
+  fetcher: typeof fetch,
+  nowMs: number,
+): Promise<CoinGeckoTokenData | null> {
+  const cgBase = (env.COINGECKO_API_BASE || "https://api.coingecko.com/api/v3").replace(
+    /\/$/,
+    "",
+  );
+  const [cgRes, dexRes] = await Promise.all([
+    fetchWithEdgeCacheAndRetry(
+      `${cgBase}/coins/solana/contract/${encodeURIComponent(mint)}`,
+      { Accept: "application/json" },
+      fetcher,
+      180,
+    ).catch(() => null),
+    fetchWithEdgeCacheAndRetry(
+      `https://api.dexscreener.com/tokens/v1/solana/${encodeURIComponent(mint)}`,
+      { Accept: "application/json" },
+      fetcher,
+      90,
+    ).catch(() => null),
+  ]);
+
+  let cgJson: Record<string, unknown> | null = null;
+  if (cgRes && cgRes.ok) {
+    try {
+      cgJson = (await cgRes.json()) as Record<string, unknown>;
+    } catch {
+      cgJson = null;
+    }
+  }
+
+  let dexPairs: Array<Record<string, unknown>> = [];
+  if (dexRes && dexRes.ok) {
+    try {
+      const parsed = await dexRes.json();
+      if (Array.isArray(parsed)) {
+        dexPairs = parsed.filter(
+          (p): p is Record<string, unknown> =>
+            Boolean(p) && typeof p === "object" && (p as Record<string, unknown>).chainId === "solana",
+        );
+      }
+    } catch {
+      dexPairs = [];
+    }
+  }
+
+  if (!cgJson && dexPairs.length === 0) return null;
+
+  const pools: PoolSnapshot[] = dexPairs
+    .map((p) => {
+      const base = (p.baseToken ?? {}) as Record<string, unknown>;
+      const quote = (p.quoteToken ?? {}) as Record<string, unknown>;
+      const liq = (p.liquidity ?? {}) as Record<string, unknown>;
+      const vol = (p.volume ?? {}) as Record<string, unknown>;
+      const chg = (p.priceChange ?? {}) as Record<string, unknown>;
+      const txns = (p.txns ?? {}) as Record<string, Record<string, unknown>>;
+      const createdMs = parseNum(p.pairCreatedAt);
+      const createdAt = createdMs ? new Date(createdMs).toISOString() : null;
+      return {
+        address: String(p.pairAddress ?? ""),
+        name: `${String(base.symbol ?? "TOKEN")} / ${String(quote.symbol ?? "SOL")}`,
+        dex: String(p.dexId ?? "solana-dex"),
+        createdAt,
+        ageDays: computeAgeDays(createdAt, nowMs),
+        reserveUsd: parseNum(liq.usd) ?? 0,
+        volume24hUsd: parseNum(vol.h24) ?? 0,
+        priceChange1hPct: parseNum(chg.h1),
+        priceChange24hPct: parseNum(chg.h24),
+        buys1h: parseNum(txns.h1?.buys) ?? 0,
+        sells1h: parseNum(txns.h1?.sells) ?? 0,
+        buys24h: parseNum(txns.h24?.buys) ?? 0,
+        sells24h: parseNum(txns.h24?.sells) ?? 0,
+      };
+    })
+    .filter((p) => p.address !== "")
+    .sort((a, b) => b.reserveUsd - a.reserveUsd);
+
+  const primaryPair = dexPairs.find(
+    (p) => String(((p.baseToken ?? {}) as Record<string, unknown>).address ?? "") === mint,
+  ) ?? dexPairs[0];
+  const primaryBase = (primaryPair?.baseToken ?? {}) as Record<string, unknown>;
+  const marketData = (cgJson?.market_data ?? {}) as Record<string, unknown>;
+  const currentPrice = (marketData.current_price ?? {}) as Record<string, unknown>;
+  const marketCap = (marketData.market_cap ?? {}) as Record<string, unknown>;
+  const fdv = (marketData.fully_diluted_valuation ?? {}) as Record<string, unknown>;
+  const totalVol = (marketData.total_volume ?? {}) as Record<string, unknown>;
+  const img = (cgJson?.image ?? {}) as Record<string, unknown>;
+  const links = (cgJson?.links ?? {}) as Record<string, unknown>;
+  const homepages = Array.isArray(links.homepage)
+    ? links.homepage.filter((w): w is string => typeof w === "string" && w.trim() !== "")
+    : [];
+
+  const totalReserveUsd = pools.reduce((s, p) => s + p.reserveUsd, 0);
+  const volume24hUsd =
+    parseNum(totalVol.usd) ?? pools.reduce((s, p) => s + p.volume24hUsd, 0);
+
+  return {
+    address: mint,
+    name: String(cgJson?.name ?? primaryBase.name ?? "Solana Token"),
+    symbol: String(cgJson?.symbol ?? primaryBase.symbol ?? "TOKEN").toUpperCase(),
+    decimals: null,
+    imageUrl: typeof img.small === "string" ? img.small : null,
+    coingeckoCoinId: typeof cgJson?.id === "string" ? cgJson.id : null,
+    priceUsd:
+      parseNum(currentPrice.usd) ?? parseNum(primaryPair?.priceUsd),
+    fdvUsd: parseNum(fdv.usd) ?? parseNum(primaryPair?.fdv),
+    marketCapUsd: parseNum(marketCap.usd) ?? parseNum(primaryPair?.marketCap),
+    totalReserveUsd,
+    volume24hUsd,
+    gtScore: cgJson ? 75 : null,
+    gtVerified: Boolean(cgJson?.id),
+    isHoneypot: null,
+    categories: Array.isArray(cgJson?.categories)
+      ? (cgJson.categories as unknown[]).filter((c): c is string => typeof c === "string")
+      : [],
+    holdersCount: null,
+    top10HolderPct: null,
+    devHoldingPct: null,
+    cgMintAuthority: null,
+    cgFreezeAuthority: null,
+    websites: homepages,
+    twitterHandle:
+      typeof links.twitter_screen_name === "string" && links.twitter_screen_name
+        ? links.twitter_screen_name
+        : null,
+    description: null,
+    pools: pools.slice(0, 8),
+    dataSource: "coingecko_api_v3_plus_dex_fallback",
+  };
+}
+
 export async function fetchCoinGeckoSolanaToken(
   mint: string,
   env: Env,
@@ -98,17 +283,25 @@ export async function fetchCoinGeckoSolanaToken(
   const { baseUrl, headers, mode } = getOnchainBase(env);
 
   const [tokenRes, infoRes] = await Promise.all([
-    fetcher(
+    fetchWithEdgeCacheAndRetry(
       `${baseUrl}/networks/solana/tokens/${encodeURIComponent(mint)}?include=top_pools`,
-      { headers },
+      headers,
+      fetcher,
+      120,
     ),
-    fetcher(
+    fetchWithEdgeCacheAndRetry(
       `${baseUrl}/networks/solana/tokens/${encodeURIComponent(mint)}/info`,
-      { headers },
+      headers,
+      fetcher,
+      300,
     ).catch(() => null),
   ]);
 
   if (tokenRes.status === 404) return null;
+  if (tokenRes.status === 429 || tokenRes.status === 503) {
+    const fallback = await fetchSolanaFallbackOn429(mint, env, fetcher, nowMs);
+    if (fallback) return fallback;
+  }
   if (!tokenRes.ok) {
     throw new Error(`CoinGecko API HTTP ${tokenRes.status}`);
   }
@@ -232,8 +425,45 @@ export async function searchSolanaTokens(
 ): Promise<SearchTokenHit[]> {
   const { baseUrl, headers } = getOnchainBase(env);
   const url = `${baseUrl}/search/pools?query=${encodeURIComponent(query)}&network=solana&include=base_token`;
-  const res = await fetcher(url, { headers });
-  if (!res.ok) return [];
+  const res = await fetchWithEdgeCacheAndRetry(url, headers, fetcher, 90);
+  if (!res.ok) {
+    // Graceful search fallback on shared-IP 429
+    try {
+      const dexRes = await fetchWithEdgeCacheAndRetry(
+        `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(query)}`,
+        { Accept: "application/json" },
+        fetcher,
+        90,
+      );
+      if (!dexRes.ok) return [];
+      const dexJson = (await dexRes.json()) as { pairs?: Array<Record<string, unknown>> };
+      const seen = new Set<string>();
+      const hits: SearchTokenHit[] = [];
+      for (const p of dexJson.pairs ?? []) {
+        if (p.chainId !== "solana") continue;
+        const base = (p.baseToken ?? {}) as Record<string, unknown>;
+        const liq = (p.liquidity ?? {}) as Record<string, unknown>;
+        const vol = (p.volume ?? {}) as Record<string, unknown>;
+        const mint = String(base.address ?? "");
+        if (!mint || seen.has(mint)) continue;
+        seen.add(mint);
+        hits.push({
+          mint,
+          name: String(base.name ?? "Unknown"),
+          symbol: String(base.symbol ?? "TOKEN"),
+          poolAddress: String(p.pairAddress ?? ""),
+          dex: String(p.dexId ?? "solana-dex"),
+          priceUsd: parseNum(p.priceUsd),
+          reserveUsd: parseNum(liq.usd) ?? 0,
+          volume24hUsd: parseNum(vol.h24) ?? 0,
+        });
+        if (hits.length >= 8) break;
+      }
+      return hits;
+    } catch {
+      return [];
+    }
+  }
   const json = (await res.json()) as {
     data?: Array<{
       attributes?: Record<string, unknown>;

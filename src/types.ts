@@ -49,7 +49,10 @@ export interface CoinGeckoTokenData {
   twitterHandle: string | null;
   description: string | null;
   pools: PoolSnapshot[];
-  dataSource: "coingecko_pro_onchain" | "coingecko_geckoterminal_public";
+  dataSource:
+    | "coingecko_pro_onchain"
+    | "coingecko_geckoterminal_public"
+    | "coingecko_api_v3_plus_dex_fallback";
 }
 
 export interface SolanaOnChainMintInfo {

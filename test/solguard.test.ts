@@ -385,6 +385,69 @@ describe("SolGuard Worker HTTP Routes, Solana Blinks & Wallet Companion", () => 
     expect(body.holdings[0]?.valueUsd).toBeCloseTo(75, 2);
     expect(body.attribution.text).toBe("Data by Coingecko API");
   });
+
+  it("recovers gracefully with HTTP 200 when public GeckoTerminal returns HTTP 429", async () => {
+    const rateLimitedFetcher: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("api.geckoterminal.com")) {
+        return new Response(JSON.stringify({ error: "rate limited" }), { status: 429 });
+      }
+      if (url.includes("/coins/solana/contract/")) {
+        return new Response(
+          JSON.stringify({
+            id: "jupiter-exchange-solana",
+            name: "Jupiter",
+            symbol: "jup",
+            market_data: {
+              current_price: { usd: 0.75 },
+              market_cap: { usd: 1_000_000_000 },
+              fully_diluted_valuation: { usd: 7_500_000_000 },
+              total_volume: { usd: 25_000_000 },
+            },
+            links: { homepage: ["https://jup.ag"], twitter_screen_name: "JupiterExchange" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("api.dexscreener.com/tokens/v1/solana/")) {
+        return new Response(
+          JSON.stringify([
+            {
+              chainId: "solana",
+              dexId: "raydium",
+              pairAddress: "poolJup429Fallback",
+              baseToken: { address: JUP_MINT, name: "Jupiter", symbol: "JUP" },
+              quoteToken: { address: USDC_MINT, name: "USD Coin", symbol: "USDC" },
+              priceUsd: "0.75",
+              liquidity: { usd: 3_500_000 },
+              volume: { h24: 18_000_000 },
+              priceChange: { h1: 0.5, h24: 2.1 },
+              txns: { h1: { buys: 400, sells: 350 }, h24: { buys: 9000, sells: 8400 } },
+              pairCreatedAt: Date.now() - 300 * 86400 * 1000,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return mockFetcher(input, init);
+    };
+
+    const res = await handleRequest(
+      new Request(`https://solguard.example.dev/api/check?mint=${JUP_MINT}`),
+      {},
+      rateLimitedFetcher,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      verdict: string;
+      onChain: { verified: boolean };
+      attribution: { text: string; apiMode: string };
+    };
+    expect(body.verdict).toBe("SAFE");
+    expect(body.onChain.verified).toBe(true);
+    expect(body.attribution.apiMode).toBe("coingecko_api_v3_plus_dex_fallback");
+    expect(body.attribution.text).toBe("Data by Coingecko API");
+  });
 });
 
 describe.runIf(process.env.LIVE_E2E === "1")("Live Mainnet & CoinGecko E2E Smoke", () => {
