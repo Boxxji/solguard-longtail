@@ -1,0 +1,20 @@
+{
+  "name": "solguard-longtail",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SolGuard — Plain-language Solana Pre-Swap Token & RWA Safety Shield, Wallet Health Companion, and Solana Blink powered by CoinGecko API & Solana RPC",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4",
+    "wrangler": "^4.14.0"
+  }
+}
